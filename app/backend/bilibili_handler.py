@@ -109,12 +109,16 @@ class BilibiliHandler:
         return target
 
     async def parse_target(self, raw: str) -> dict:
-        """Return ``{"kind": "video"|"episode", "id": ..., "url": ...}``."""
+        """Return ``{"kind": "video"|"episode", "id": ..., "url": ..., "p": ...}``."""
         url = await self.resolve_url(raw)
+        # 分 P 视频用 ?p=N 指定第几 P（合集里每集是独立 BV，不走这里）
+        pm = re.search(r"[?&]p=(\d+)", url or "")
+        page = int(pm.group(1)) if pm else 1
 
         m = re.search(r"bilibili\.com/video/(BV[0-9A-Za-z]+)", url)
         if m:
-            return {"kind": "video", "id": m.group(1), "url": f"https://www.bilibili.com/video/{m.group(1)}"}
+            return {"kind": "video", "id": m.group(1), "p": page,
+                    "url": f"https://www.bilibili.com/video/{m.group(1)}"}
 
         m = re.search(r"bilibili\.com/video/av(\d+)", url)
         if m:
@@ -187,11 +191,66 @@ class BilibiliHandler:
         stat = info.get("stat") or {}
         owner = info.get("owner") or {}
 
-        # A multi-part video (合集/分P): the first page is what we process.
-        first_page = pages[0] if pages else {}
-        cid = info.get("cid") or first_page.get("cid")
+        # 多 P 视频要按 ?p=N 选具体那一 P，而不是永远第一 P
+        page_index = int(target.get("p") or 1)
+        current_page = next((x for x in pages if x.get("page") == page_index), None)
+        if current_page is None:
+            current_page = pages[0] if pages else {}
+        cid = current_page.get("cid") or info.get("cid")
         if not cid and target["kind"] == "episode":
             cid = info.get("cid")
+
+        # 这个视频属于合集（ugc_season）还是多 P？把整份清单给前端，
+        # 让用户自己挑要生成哪几集。
+        bvid = info.get("bvid") or (target["id"] if target["kind"] == "video" else "")
+        episodes: list[dict] = []
+        season = info.get("ugc_season") or {}
+        if season:
+            for section in season.get("sections") or []:
+                for ep in section.get("episodes") or []:
+                    arc = ep.get("arc") or {}
+                    ep_bvid = ep.get("bvid") or arc.get("bvid") or ""
+                    episodes.append({
+                        "index": len(episodes) + 1,
+                        "title": ep.get("title") or arc.get("title") or "",
+                        "duration": arc.get("duration") or 0,
+                        "bvid": ep_bvid,
+                        "p": 1,
+                        "kind": "season",
+                        "url": f"https://www.bilibili.com/video/{ep_bvid}" if ep_bvid else "",
+                    })
+            collection_title = season.get("title") or ""
+        elif len(pages) > 1:
+            for pg in pages:
+                episodes.append({
+                    "index": pg.get("page"),
+                    "title": pg.get("part") or f"P{pg.get('page')}",
+                    "duration": pg.get("duration") or 0,
+                    "bvid": bvid,
+                    "p": pg.get("page"),
+                    "kind": "part",
+                    "url": f"https://www.bilibili.com/video/{bvid}?p={pg.get('page')}",
+                })
+            collection_title = ""
+        else:
+            collection_title = ""
+
+        current_episode = None
+        if episodes:
+            if episodes[0]["kind"] == "season":
+                current_episode = next((e for e in episodes if e.get("bvid") == bvid), None)
+            else:
+                current_episode = next((e for e in episodes if e["index"] == page_index), None)
+
+        is_multi = len(episodes) > 1
+        current_index = 0
+        if is_multi:
+            if episodes and episodes[0]["kind"] == "season":
+                current_index = next(
+                    (e["index"] for e in episodes if e.get("bvid") == bvid), 0
+                )
+            else:
+                current_index = page_index
 
         subtitle_list = ((info.get("subtitle") or {}).get("list")) or []
 
@@ -203,7 +262,11 @@ class BilibiliHandler:
             "epid": target["id"] if target["kind"] == "episode" else None,
             "title": info.get("title") or info.get("season_title") or "未知标题",
             "desc": (info.get("desc") or "").strip(),
-            "duration": info.get("duration") or first_page.get("duration") or 0,
+            # 多 P / 合集时，info.duration 是整份总时长；
+            # 单集笔记要写的是这一集的时长，总时长另放在 total_duration。
+            "duration": (current_episode or {}).get("duration")
+            or current_page.get("duration")
+            or info.get("duration") or 0,
             "pic": info.get("pic") or info.get("cover") or "",
             "pubdate": info.get("pubdate") or 0,
             "tname": info.get("tname") or "",
@@ -230,10 +293,16 @@ class BilibiliHandler:
                 }
                 for p in pages
             ],
+            "collection_title": collection_title if is_multi else "",
+            "is_multi": is_multi,
+            "current_index": current_index,
+            "total_duration": sum(e["duration"] for e in episodes) or (info.get("duration") or 0),
+            "episodes": episodes,
             "has_subtitle": bool(subtitle_list),
             "subtitle_list": subtitle_list,
             "quality": info.get("quality", 80),
-            "url": target["url"],
+            "url": (f"https://www.bilibili.com/video/{bvid}?p={page_index}"
+                    if (len(pages) > 1 and page_index > 1) else target["url"]),
         }
 
     # ------------------------------------------------------------ download --

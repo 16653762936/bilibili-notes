@@ -345,5 +345,334 @@
   watchSettingsField();
 })();
     </script>
+
+    <script>
+/* 合集 / 多P：解析后列出全部剧集，让用户勾选要生成哪些笔记。
+ * 前端是已构建的 React bundle，没有源码，所以这里通过拦截 fetch 拿解析结果，
+ * 再自己渲染一块面板；不碰 React 的内部状态。
+ */
+(function () {
+  "use strict";
+  if (window.__dsEpisodePanelLoaded) return;
+  window.__dsEpisodePanelLoaded = true;
+
+  var state = { video: null, panel: null, running: false, taskId: null, cancelFlag: false };
+
+  function el(id) { return document.getElementById(id); }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return h ? h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0")
+             : m + ":" + String(s).padStart(2, "0");
+  }
+
+  /* ---------- 面板 ---------- */
+  function toolbarRow() {
+    var btn = [].slice.call(document.querySelectorAll("button"))
+      .filter(function (b) { return b.innerText.trim() === "解析信息"; })[0];
+    return btn ? btn.parentElement : null;
+  }
+
+  function ensurePanel() {
+    if (!state.panel) {
+      var p = document.createElement("div");
+      p.id = "ds-ep-panel";
+      p.style.cssText = "margin:10px 0 2px;border:1px solid var(--line);border-radius:10px;" +
+        "background:var(--bg-1);overflow:hidden;display:none";
+      state.panel = p;
+    }
+    var row = toolbarRow();
+    if (!row) return null;
+    if (!document.body.contains(state.panel)) {
+      row.parentElement.insertBefore(state.panel, row.nextSibling);
+    }
+    return state.panel;
+  }
+
+  function hide() {
+    if (state.panel) state.panel.style.display = "none";
+  }
+
+  function render(video) {
+    state.video = video;
+    var panel = ensurePanel();
+    if (!panel) return;
+    var eps = video.episodes || [];
+    var isSeason = eps.length && eps[0].kind === "season";
+    var title = video.collection_title
+      ? "合集「" + video.collection_title + "」"
+      : (isSeason ? "合集" : "多 P 视频");
+
+    panel.innerHTML = "";
+    var head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
+      "border-bottom:1px solid var(--line-soft);background:var(--bg-2);flex-wrap:wrap";
+    head.innerHTML =
+      '<span style="font-size:12px;color:var(--fg-1);font-weight:600">' + title + '</span>' +
+      '<span class="chip">共 ' + eps.length + ' 集</span>' +
+      '<span class="chip">总时长 ' + fmtDur(video.total_duration) + '</span>' +
+      '<span id="ds-ep-count" style="font-size:11px;color:var(--fg-2);margin-left:auto"></span>';
+    panel.appendChild(head);
+
+    var tools = document.createElement("div");
+    tools.style.cssText = "display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line-soft)";
+    tools.innerHTML =
+      '<button class="btn btn-sm btn-outline" id="ds-ep-all">全选</button>' +
+      '<button class="btn btn-sm btn-outline" id="ds-ep-none">全不选</button>' +
+      '<button class="btn btn-sm btn-outline" id="ds-ep-cur">只选当前</button>';
+    panel.appendChild(tools);
+
+    var list = document.createElement("div");
+    list.style.cssText = "max-height:260px;overflow:auto;padding:4px 0";
+    eps.forEach(function (e, i) {
+      var row = document.createElement("label");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;font-size:12px";
+      row.onmouseenter = function () { row.style.background = "var(--bg-2)"; };
+      row.onmouseleave = function () { row.style.background = ""; };
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = e.url;
+      cb.dataset.idx = e.index;
+      cb.checked = e.index === video.current_index;
+      cb.onchange = updateCount;
+      var idx = document.createElement("span");
+      idx.className = "mono";
+      idx.style.cssText = "color:var(--fg-3);width:30px;text-align:right";
+      idx.textContent = "#" + e.index;
+      var t = document.createElement("span");
+      t.style.cssText = "flex:1;color:var(--fg-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+      t.textContent = e.title || ("第 " + e.index + " 集");
+      var d = document.createElement("span");
+      d.style.cssText = "color:var(--fg-3);font-size:11px";
+      d.textContent = fmtDur(e.duration);
+      row.appendChild(cb); row.appendChild(idx); row.appendChild(t); row.appendChild(d);
+      list.appendChild(row);
+    });
+    panel.appendChild(list);
+
+    var foot = document.createElement("div");
+    foot.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
+      "border-top:1px solid var(--line-soft);background:var(--bg-2)";
+    foot.innerHTML =
+      '<span style="font-size:11px;color:var(--fg-3)">每集生成一篇独立笔记（会依次排队处理）</span>' +
+      '<button class="btn btn-primary" id="ds-ep-go" style="margin-left:auto">生成所选</button>';
+    panel.appendChild(foot);
+
+    el("ds-ep-all").onclick = function () { setAll(true); };
+    el("ds-ep-none").onclick = function () { setAll(false); };
+    el("ds-ep-cur").onclick = function () {
+      var boxes = panel.querySelectorAll('#ds-ep-panel input[type=checkbox]');
+      boxes.forEach(function (b) { b.checked = Number(b.dataset.idx) === video.current_index; });
+      updateCount();
+    };
+    el("ds-ep-go").onclick = generate;
+    panel.style.display = "block";
+    updateCount();
+  }
+
+  function boxes() {
+    return state.panel ? [].slice.call(state.panel.querySelectorAll("input[type=checkbox]")) : [];
+  }
+
+  function setAll(on) {
+    boxes().forEach(function (b) { b.checked = on; });
+    updateCount();
+  }
+
+  function updateCount() {
+    var n = boxes().filter(function (b) { return b.checked; }).length;
+    var c = el("ds-ep-count");
+    if (c) c.textContent = "已选 " + n + " 集";
+    var go = el("ds-ep-go");
+    if (go) { go.textContent = n ? "生成所选（" + n + " 篇）" : "生成所选"; go.disabled = !n || state.running; }
+  }
+
+  /* ---------- 进度条 ---------- */
+  function strip() {
+    var s = el("ds-batch-strip");
+    if (s) return s;
+    s = document.createElement("div");
+    s.id = "ds-batch-strip";
+    s.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:300;" +
+      "display:none;align-items:center;gap:10px;min-width:480px;max-width:min(760px,92vw);" +
+      "background:var(--bg-1);border:1px solid var(--line);border-radius:12px;" +
+      "box-shadow:0 14px 36px rgba(0,0,0,.38);padding:11px 13px";
+    s.innerHTML =
+      '<div id="ds-batch-icon" style="font-size:15px;flex:0 0 auto">⏳</div>' +
+      '<div style="flex:1;min-width:0">' +
+      '  <div id="ds-batch-title" style="font-size:12px;color:var(--fg-1);font-weight:600;' +
+      '    white-space:nowrap;overflow:hidden;text-overflow:ellipsis">准备中…</div>' +
+      '  <div style="height:4px;background:var(--bg-3);border-radius:3px;margin-top:6px;overflow:hidden">' +
+      '    <div id="ds-batch-fill" style="height:100%;width:0;background:var(--accent);transition:width .25s"></div>' +
+      '  </div>' +
+      '  <div id="ds-batch-sub" style="font-size:10.5px;color:var(--fg-3);margin-top:5px;' +
+      '    white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>' +
+      '</div>' +
+      '<button id="ds-batch-stop" class="btn btn-sm btn-outline" style="white-space:nowrap">停止</button>' +
+      '<button id="ds-batch-x" class="btn btn-sm btn-ghost" title="关闭" style="white-space:nowrap">✕</button>';
+    document.body.appendChild(s);
+    el("ds-batch-x").onclick = function () { if (!state.running) s.style.display = "none"; };
+    el("ds-batch-stop").onclick = stop;
+    return s;
+  }
+
+  function showStrip() { var s = strip(); s.style.display = "flex"; return s; }
+  function setStrip(title, sub, pct, color) {
+    var s = showStrip();
+    el("ds-batch-title").textContent = title;
+    el("ds-batch-sub").textContent = sub || "";
+    var f = el("ds-batch-fill");
+    f.style.width = Math.max(0, Math.min(100, pct || 0)) + "%";
+    f.style.background = color || "var(--accent)";
+  }
+
+  function stop() {
+    state.cancelFlag = true;
+    if (state.taskId) {
+      fetch("/api/cancel/" + state.taskId, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: "{}" }).catch(function () {});
+    }
+    setStrip("已停止", "后面的剧集不再处理", 100, "var(--fg-2)");
+    setTimeout(function () { state.running = false; updateCount(); }, 300);
+  }
+
+  /* ---------- 批量生成 ---------- */
+  function runOne(url) {
+    return new Promise(function (resolve) {
+      fetch("/api/process", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: url, note_style: state.noteStyle })
+      })
+        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+        .then(function (res) {
+          if (!res.ok) { resolve({ ok: false, error: (res.b && res.b.detail) || "提交失败" }); return; }
+          var tid = res.b.task_id;
+          state.taskId = tid;
+          var es = new EventSource("/api/progress/" + tid);
+          var settled = false;
+          function done(result) {
+            if (settled) return;
+            settled = true;
+            try { es.close(); } catch (e) {}
+            state.taskId = null;
+            resolve(result);
+          }
+          es.onmessage = function (ev) {
+            var d;
+            try { d = JSON.parse(ev.data); } catch (e) { return; }
+            if (d.type === "progress") {
+              setStrip(state.curLabel, (d.step ? d.step + " · " : "") + (d.message || ""),
+                state.basePct + ((d.progress || 0) / 100) * state.stepPct);
+            } else if (d.type === "saved") {
+              done({ ok: true, path: d.saved_path });
+            } else if (d.type === "error") {
+              done({ ok: false, error: d.message });
+            } else if (d.type === "closed") {
+              done({ ok: false, error: "任务提前结束" });
+            }
+          };
+          es.onerror = function () { done({ ok: false, error: "进度连接中断" }); };
+        })
+        .catch(function (e) { resolve({ ok: false, error: "请求后端失败：" + e }); });
+    });
+  }
+
+  function generate() {
+    if (state.running) return;
+    var v = state.video;
+    if (!v) return;
+    var chosen = boxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    if (!chosen.length) return;
+
+    state.running = true; state.cancelFlag = false;
+    updateCount();
+    state.stepPct = 100 / chosen.length;
+    var ok = 0, failed = 0, firstError = "";
+
+    fetch("/api/config", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (cfg) { state.noteStyle = (cfg && cfg.note_style) || "full"; })
+      .catch(function () { state.noteStyle = "full"; })
+      .then(function () { return runQueue(); });
+
+    function runQueue() {
+      var i = 0;
+      function next() {
+        if (state.cancelFlag || i >= chosen.length) return finish();
+        var url = chosen[i];
+        var ep = (v.episodes || []).filter(function (e) { return e.url === url; })[0] || {};
+        state.curLabel = "第 " + (i + 1) + "/" + chosen.length + " 集：" + (ep.title || "").slice(0, 26);
+        state.basePct = i * state.stepPct;
+        setStrip(state.curLabel, "正在提交…", state.basePct);
+        runOne(url).then(function (res) {
+          if (res.ok) ok++; else { failed++; firstError = firstError || res.error || ""; }
+          i++;
+          setStrip(state.curLabel, res.ok ? "✓ 已生成" : ("✗ " + (res.error || "").slice(0, 60)),
+            i * state.stepPct, res.ok ? "var(--ok)" : "var(--err)");
+          setTimeout(next, 400);
+        });
+      }
+      next();
+    }
+
+    function finish() {
+      state.running = false;
+      updateCount();
+      setStrip("批量生成结束", "成功 " + ok + " 篇" + (failed ? "，失败 " + failed + " 篇" + (firstError ? "（" + firstError.slice(0, 50) + "）" : "") : ""),
+        100, failed ? "var(--err)" : "var(--ok)");
+      try {
+        var refresh = [].slice.call(document.querySelectorAll("button"))
+          .filter(function (b) { return b.innerText.trim() === "刷新列表"; })[0];
+        if (refresh) refresh.click();
+      } catch (e) {}
+    }
+  }
+
+  /* ---------- 拦截解析结果 ---------- */
+  function installFetchHook() {
+    var orig = window.fetch;
+    if (!orig || orig.__dsEpisodeHook) return;
+    var wrapped = function (input, init) {
+      var p = orig.apply(this, arguments);
+      try {
+        var url = typeof input === "string" ? input : ((input && input.url) || "");
+        if (url.indexOf("/api/inspect") !== -1) {
+          p.then(function (r) { return r.clone().json(); })
+            .then(function (d) {
+              var v = d && d.video;
+              if (v && v.is_multi && (v.episodes || []).length > 1) render(v);
+              else hide();
+            })
+            .catch(function () {});
+        }
+      } catch (e) {}
+      return p;
+    };
+    wrapped.__dsEpisodeHook = true;
+    window.fetch = wrapped;
+  }
+
+  function watch() {
+    installFetchHook();
+    var mo = new MutationObserver(function () {
+      if (!state.video) return;
+      var p = ensurePanel();
+      if (p && p.style.display === "none" && (state.video.episodes || []).length > 1) {
+        render(state.video);
+      }
+    });
+    if (document.body) mo.observe(document.body, { childList: true, subtree: true });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", watch);
+  } else {
+    watch();
+  }
+})();
+
+    </script>
   </body>
 </html>
