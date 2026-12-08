@@ -101,12 +101,24 @@ class ConfigRequest(BaseModel):
 
 
 class ProcessRequest(BaseModel):
-    url: str
+    url: str = ""
     note_style: Optional[str] = None
     deepseek_api_key: Optional[str] = None
     save_path: Optional[str] = None
     max_chars: Optional[int] = 80000
     prompt_template: Optional[str] = None
+    # 合集：一次传多集，combine=True 时合并成一篇总笔记
+    urls: Optional[list[str]] = None
+    combine: Optional[bool] = False
+    title: Optional[str] = None
+
+
+class MergeRequest(BaseModel):
+    """把已存在的多篇笔记合并成一篇。"""
+
+    paths: list[str]
+    title: Optional[str] = None
+    note_style: Optional[str] = None
 
 
 class InspectRequest(BaseModel):
@@ -576,6 +588,307 @@ async def download_only_background(
         emit("closed")
 
 
+COLLECTION_PROMPT = """## 本次任务是「合集总笔记」
+
+输入是一整套视频（合集 / 多 P）的合并文稿，每集用 `## 第N集：标题` 分隔。
+请生成**一篇覆盖整个系列的总笔记**，而不是逐集笔记的拼接：
+
+- 开头先用 3-5 句讲清：这一整套在讲什么、各集之间是什么关系（并列 / 递进 / 从入门到实战）
+- `outline` 要体现**系列结构**：按主题或按集归纳，能看出递进关系
+- `details` 里每条用 `第N集` 标明出自哪一集；同一主题跨多集时合并成一条，标注"（第2、3集）"
+- 结尾或 summary 里点明：如果只想看一部分，哪几集最值得看
+- 不同集之间重复的内容合并，只保留一次
+"""
+
+
+async def process_collection_background(
+    task_id: str,
+    urls: list[str],
+    api_key: str,
+    save_path: str,
+    max_chars: int = 200000,
+    prompt_template: str = "",
+    note_style: str = DEFAULT_NOTE_STYLE,
+):
+    """把多集视频的文稿合成一篇「合集总笔记」。"""
+    cfg = load_config()
+    task = tasks[task_id]
+    queue: asyncio.Queue = task["queue"]
+    loop = asyncio.get_running_loop()
+    started = time.time()
+    media_files: list[str] = []
+
+    def emit(event_type: str, **payload):
+        payload["type"] = event_type
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            queue.put_nowait(payload)
+        else:
+            loop.call_soon_threadsafe(queue.put_nowait, payload)
+
+    def progress(step: str, message: str, pct: int):
+        emit("progress", step=step, message=message, progress=pct)
+
+    try:
+        total = len(urls)
+        parts: list[tuple[int, dict, str]] = []
+        stt_model = cfg.get("whisper_model") or "base"
+        span = 62.0 / max(total, 1)
+
+        for i, url in enumerate(urls, 1):
+            base = 4 + (i - 1) * span
+            progress("parsing", f"第 {i}/{total} 集：正在解析…", int(base))
+            handler = build_video_handler(url)
+            info = await parse_video_with_retry(handler, url)
+            title = info.get("title") or f"第 {i} 集"
+            progress("downloading", f"第 {i}/{total} 集：正在下载…", int(base + span * 0.25))
+
+            def on_dl(evt, _base=base, _span=span, _i=i):
+                pct = evt.get("percent")
+                if pct is None:
+                    return
+                progress("downloading", f"第 {_i}/{total} 集：下载中 {pct:.0f}%",
+                         int(_base + _span * 0.25 + _span * 0.35 * (pct / 100.0)))
+
+            video_path, audio_path = await handler.download_video(
+                info, CACHE_DIR, progress_cb=on_dl
+            )
+            media_files.extend([video_path, audio_path])
+
+            progress("extracting", f"第 {i}/{total} 集：检查字幕…", int(base + span * 0.65))
+            transcript = None
+            try:
+                subtitle = await asyncio.wait_for(
+                    handler.get_subtitles(info, cid=info.get("cid"),
+                                          known_subtitles=info.get("subtitle_list") or []),
+                    timeout=45,
+                )
+                if subtitle and subtitle.get("text"):
+                    transcript = subtitle["text"]
+            except Exception:  # noqa: BLE001 - 没字幕就走语音识别
+                transcript = None
+
+            if not transcript:
+                progress("transcribing", f"第 {i}/{total} 集：语音转写中…", int(base + span * 0.7))
+
+                def on_stt(value, _base=base, _span=span, _i=i):
+                    if isinstance(value, (int, float)):
+                        progress("transcribing", f"第 {_i}/{total} 集：转写 {float(value):.0f}%",
+                                 int(_base + _span * 0.7 + _span * 0.3 * (float(value) / 100.0)))
+                    else:
+                        progress("transcribing", f"第 {_i}/{total} 集：{value}", int(_base + span * 0.7))
+
+                transcript = await transcribe_audio(audio_path, on_stt, model_size=stt_model)
+            if not transcript:
+                progress("transcribing", f"第 {i}/{total} 集没有识别出文字，已跳过", int(base + span))
+                continue
+            parts.append((i, info, transcript))
+            try:
+                await handler.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not parts:
+            raise BilibiliError("这几集都没有提取到文字，无法生成合集笔记。")
+
+        merged = "\n\n".join(f"## 第{i}集：{info.get('title') or ''}\n{text}" for i, info, text in parts)
+        first_info = parts[0][1]
+        collection_title = (task.get("collection_title") or "").strip()
+        if not collection_title:
+            collection_title = first_info.get("title") or "合集"
+        total_duration = sum(int(info.get("duration") or 0) for _, info, _ in parts)
+
+        progress("summarizing", f"AI 正在汇总 {len(parts)} 集的内容…", 70)
+        result = await summarize_text(
+            merged,
+            collection_title,
+            parts[0][1].get("url") or urls[0],
+            api_key,
+            max_chars,
+            (prompt_template + "\n\n" if prompt_template else "") + COLLECTION_PROMPT,
+            meta={
+                "owner": (first_info.get("owner") or {}).get("name", ""),
+                "duration": format_duration_short(total_duration),
+                "tname": first_info.get("tname", ""),
+                "desc": f"合集共 {len(parts)} 集",
+            },
+            note_style=note_style,
+            on_progress=lambda stage, done, tot: progress(
+                "summarizing", f"AI 汇总中… {done}/{tot}" if stage == "chunk" else "AI 正在合并结论…", 72
+            ),
+            reader_background=cfg.get("knowledge_background", "") or "",
+            force_chunked=True,
+        )
+        result["title"] = collection_title + "（合集）"
+        result["url"] = parts[0][1].get("url") or urls[0]
+        result["video"] = {
+            "platform": first_info.get("platform") or "Bilibili",
+            "bvid": f"collection_{len(parts)}",
+            "title": collection_title,
+            "url": result["url"],
+            "duration": total_duration,
+            "owner": first_info.get("owner") or {},
+            "stat": {},
+            "episodes_count": len(parts),
+        }
+        result["_stats"] = {
+            "episodes": len(parts),
+            "transcript_chars": sum(len(t) for _, _, t in parts),
+            "elapsed": round(time.time() - started, 1),
+        }
+        progress("screenshots", "合集笔记跳过截图", 95)
+
+        task["result"] = result
+        task["save_path"] = save_path
+        if cfg.get("auto_save", True):
+            try:
+                saved = NoteGenerator(save_path).save_note(result, "collection")
+                task["saved_path"] = saved
+                emit("saved", saved_path=saved, save_path=save_path, auto=True)
+            except OSError as exc:
+                print(f"[collection-save] failed: {exc}")
+
+        progress("screenshots", "合集笔记已生成", 100)
+        emit("preview", result=result)
+    except (BilibiliError, DouyinError, TranscriptionError) as exc:
+        emit("error", message=str(exc))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        emit("error", message=f"{type(exc).__name__}: {exc}")
+    finally:
+        if not cfg.get("keep_media"):
+            for f in set(media_files):
+                try:
+                    if f and os.path.exists(f) and os.path.abspath(f).startswith(os.path.abspath(CACHE_DIR)):
+                        os.remove(f)
+                except OSError:
+                    pass
+        emit("closed")
+
+
+MERGE_PROMPT = """## 本次任务是「合并笔记」
+
+下面是同一个人从不同视频整理的几篇笔记，请把它们合并成**一篇**：
+
+- 相同或重复的内容只保留一次，不要出现两遍
+- 说法冲突时并列保留，并用「（另一篇认为…）」注明
+- 按**主题重组结构**，不要按原笔记顺序照搬拼接
+- `outline` 要体现合并后的知识结构；`details` 每条注明来自哪篇笔记
+- `terms` 合并去重，同一个名词只解释一次
+- 合并后信息量不能比原来少：原文里的公式、步骤、数据都要保留
+"""
+
+
+def _strip_frontmatter(text: str) -> str:
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            return parts[2].lstrip("\n")
+    return text
+
+
+async def merge_notes_background(
+    task_id: str,
+    docs: list[tuple[str, str]],
+    api_key: str,
+    save_path: str,
+    title: str,
+    note_style: str,
+    max_chars: int,
+):
+    """把多篇已有笔记合并成一篇。"""
+    cfg = load_config()
+    task = tasks[task_id]
+    queue: asyncio.Queue = task["queue"]
+    loop = asyncio.get_running_loop()
+    started = time.time()
+
+    def emit(event_type: str, **payload):
+        payload["type"] = event_type
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            queue.put_nowait(payload)
+        else:
+            loop.call_soon_threadsafe(queue.put_nowait, payload)
+
+    def progress(step: str, message: str, pct: int):
+        emit("progress", step=step, message=message, progress=pct)
+
+    try:
+        progress("summarizing", f"正在读取 {len(docs)} 篇笔记…", 15)
+        merged = "\n\n".join(f"## 笔记：{name}\n{body}" for name, body in docs)
+        final_title = (title or "").strip() or f"{docs[0][0]} 等 {len(docs)} 篇合并"
+
+        progress("summarizing", "AI 正在合并…", 35)
+        result = await summarize_text(
+            merged,
+            final_title,
+            f"merged:{len(docs)}",
+            api_key,
+            max_chars,
+            MERGE_PROMPT,
+            meta={"desc": f"由 {len(docs)} 篇笔记合并"},
+            note_style=note_style,
+            on_progress=lambda stage, done, tot: progress(
+                "summarizing",
+                f"AI 合并中… {done}/{tot}" if stage == "chunk" else "AI 正在统一结论…",
+                35 + int(done / max(tot, 1) * 45),
+            ),
+            reader_background=cfg.get("knowledge_background", "") or "",
+            force_chunked=True,
+        )
+        result["title"] = final_title
+        result["url"] = f"合并自 {len(docs)} 篇笔记"
+        result["video"] = {
+            "platform": "Merged",
+            "bvid": f"merged_{len(docs)}",
+            "title": final_title,
+            "url": "",
+            "duration": 0,
+            "owner": {},
+            "stat": {},
+        }
+        result["_stats"] = {
+            "sources": len(docs),
+            "chars": sum(len(b) for _, b in docs),
+            "elapsed": round(time.time() - started, 1),
+        }
+        progress("screenshots", "合并完成", 90)
+
+        task["result"] = result
+        task["save_path"] = save_path
+        if cfg.get("auto_save", True):
+            try:
+                saved = NoteGenerator(save_path).save_note(result, "merged")
+                task["saved_path"] = saved
+                emit("saved", saved_path=saved, save_path=save_path, auto=True)
+            except OSError as exc:
+                print(f"[merge-save] failed: {exc}")
+        progress("screenshots", "合并笔记已生成", 100)
+        emit("preview", result=result)
+    except (BilibiliError, TranscriptionError) as exc:
+        emit("error", message=str(exc))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        emit("error", message=f"{type(exc).__name__}: {exc}")
+    finally:
+        emit("closed")
+
+
 # -------------------------------------------------------------------- routes
 
 
@@ -594,7 +907,38 @@ async def start_process(req: ProcessRequest):
 
     task_id = str(uuid.uuid4())[:8]
     save_path = resolve_save_path(req.save_path or cfg.get("save_path"))
+    wanted = [normalize_video_url(u) or (u or "").strip() for u in (req.urls or [])]
+    wanted = [u for u in wanted if u]
     video_url = normalize_video_url(req.url) or (req.url or "").strip()
+
+    # 合集模式：多集合并成一篇总笔记
+    if req.combine and wanted:
+        tasks[task_id] = {
+            "queue": asyncio.Queue(),
+            "created": time.time(),
+            "url": wanted[0],
+            "kind": "collection",
+            "urls": wanted,
+            "collection_title": req.title or "",
+        }
+        handle = asyncio.create_task(
+            process_collection_background(
+                task_id,
+                wanted,
+                api_key,
+                save_path,
+                max_chars=req.max_chars or max(cfg.get("max_chars") or 80000, 200000),
+                prompt_template=req.prompt_template if req.prompt_template is not None else cfg.get("prompt_template", ""),
+                note_style=(req.note_style or cfg.get("note_style") or DEFAULT_NOTE_STYLE),
+            )
+        )
+        tasks[task_id]["handle"] = handle
+        return {"task_id": task_id, "save_path": save_path,
+                "mode": "collection", "episodes": len(wanted)}
+
+    if not video_url:
+        raise HTTPException(status_code=400, detail="请先粘贴视频链接")
+
     tasks[task_id] = {"queue": asyncio.Queue(), "created": time.time(), "url": video_url}
 
     handle = asyncio.create_task(
@@ -609,7 +953,52 @@ async def start_process(req: ProcessRequest):
         )
     )
     tasks[task_id]["handle"] = handle
-    return {"task_id": task_id, "save_path": save_path}
+    return {"task_id": task_id, "save_path": save_path, "mode": "single"}
+
+
+@app.post("/api/merge")
+async def merge_notes(req: MergeRequest):
+    """把已存在的多篇笔记合并成一篇。"""
+    cfg = load_config()
+    api_key = (cfg.get("deepseek_api_key") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请先在设置中配置 DeepSeek API Key")
+
+    root = os.path.realpath(resolve_save_path(cfg.get("save_path")))
+    docs: list[tuple[str, str]] = []
+    for raw in (req.paths or [])[:60]:
+        full = os.path.realpath(os.path.expanduser(raw))
+        if not full.startswith(root + os.sep) or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        body = _strip_frontmatter(text).strip()
+        if body:
+            docs.append((os.path.splitext(os.path.basename(full))[0], body))
+
+    if len(docs) < 2:
+        raise HTTPException(status_code=400, detail="至少选择两篇可读取的笔记")
+
+    note_style = req.note_style or cfg.get("note_style") or DEFAULT_NOTE_STYLE
+    task_id = str(uuid.uuid4())[:8]
+    save_path = resolve_save_path(cfg.get("save_path"))
+    tasks[task_id] = {"queue": asyncio.Queue(), "created": time.time(), "kind": "merge"}
+    handle = asyncio.create_task(
+        merge_notes_background(
+            task_id,
+            docs,
+            api_key,
+            save_path,
+            req.title or "",
+            note_style,
+            max(cfg.get("max_chars") or 80000, 200000),
+        )
+    )
+    tasks[task_id]["handle"] = handle
+    return {"task_id": task_id, "sources": len(docs), "save_path": save_path}
 
 
 @app.post("/api/cancel/{task_id}")

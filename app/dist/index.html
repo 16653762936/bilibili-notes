@@ -347,16 +347,16 @@
     </script>
 
     <script>
-/* 合集 / 多P：解析后列出全部剧集，让用户勾选要生成哪些笔记。
- * 前端是已构建的 React bundle，没有源码，所以这里通过拦截 fetch 拿解析结果，
- * 再自己渲染一块面板；不碰 React 的内部状态。
+/* 1) 合集/多P：列出剧集，可选「每集一篇」或「合并为一篇」
+ * 2) 现有笔记：选择多篇合并成一篇
+ * React bundle 没有源码，这里用原生 DOM 注入，不改 React 状态。
  */
 (function () {
   "use strict";
   if (window.__dsEpisodePanelLoaded) return;
   window.__dsEpisodePanelLoaded = true;
 
-  var state = { video: null, panel: null, running: false, taskId: null, cancelFlag: false };
+  var st = { video: null, panel: null, running: false, taskId: null, cancel: false, mode: "each", noteStyle: "full" };
 
   function el(id) { return document.getElementById(id); }
 
@@ -367,134 +367,13 @@
              : m + ":" + String(s).padStart(2, "0");
   }
 
-  /* ---------- 面板 ---------- */
-  function toolbarRow() {
-    var btn = [].slice.call(document.querySelectorAll("button"))
-      .filter(function (b) { return b.innerText.trim() === "解析信息"; })[0];
-    return btn ? btn.parentElement : null;
-  }
-
-  function ensurePanel() {
-    if (!state.panel) {
-      var p = document.createElement("div");
-      p.id = "ds-ep-panel";
-      p.style.cssText = "margin:10px 0 2px;border:1px solid var(--line);border-radius:10px;" +
-        "background:var(--bg-1);overflow:hidden;display:none";
-      state.panel = p;
-    }
-    var row = toolbarRow();
-    if (!row) return null;
-    if (!document.body.contains(state.panel)) {
-      row.parentElement.insertBefore(state.panel, row.nextSibling);
-    }
-    return state.panel;
-  }
-
-  function hide() {
-    if (state.panel) state.panel.style.display = "none";
-  }
-
-  function render(video) {
-    state.video = video;
-    var panel = ensurePanel();
-    if (!panel) return;
-    var eps = video.episodes || [];
-    var isSeason = eps.length && eps[0].kind === "season";
-    var title = video.collection_title
-      ? "合集「" + video.collection_title + "」"
-      : (isSeason ? "合集" : "多 P 视频");
-
-    panel.innerHTML = "";
-    var head = document.createElement("div");
-    head.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
-      "border-bottom:1px solid var(--line-soft);background:var(--bg-2);flex-wrap:wrap";
-    head.innerHTML =
-      '<span style="font-size:12px;color:var(--fg-1);font-weight:600">' + title + '</span>' +
-      '<span class="chip">共 ' + eps.length + ' 集</span>' +
-      '<span class="chip">总时长 ' + fmtDur(video.total_duration) + '</span>' +
-      '<span id="ds-ep-count" style="font-size:11px;color:var(--fg-2);margin-left:auto"></span>';
-    panel.appendChild(head);
-
-    var tools = document.createElement("div");
-    tools.style.cssText = "display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line-soft)";
-    tools.innerHTML =
-      '<button class="btn btn-sm btn-outline" id="ds-ep-all">全选</button>' +
-      '<button class="btn btn-sm btn-outline" id="ds-ep-none">全不选</button>' +
-      '<button class="btn btn-sm btn-outline" id="ds-ep-cur">只选当前</button>';
-    panel.appendChild(tools);
-
-    var list = document.createElement("div");
-    list.style.cssText = "max-height:260px;overflow:auto;padding:4px 0";
-    eps.forEach(function (e, i) {
-      var row = document.createElement("label");
-      row.style.cssText = "display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;font-size:12px";
-      row.onmouseenter = function () { row.style.background = "var(--bg-2)"; };
-      row.onmouseleave = function () { row.style.background = ""; };
-      var cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.value = e.url;
-      cb.dataset.idx = e.index;
-      cb.checked = e.index === video.current_index;
-      cb.onchange = updateCount;
-      var idx = document.createElement("span");
-      idx.className = "mono";
-      idx.style.cssText = "color:var(--fg-3);width:30px;text-align:right";
-      idx.textContent = "#" + e.index;
-      var t = document.createElement("span");
-      t.style.cssText = "flex:1;color:var(--fg-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-      t.textContent = e.title || ("第 " + e.index + " 集");
-      var d = document.createElement("span");
-      d.style.cssText = "color:var(--fg-3);font-size:11px";
-      d.textContent = fmtDur(e.duration);
-      row.appendChild(cb); row.appendChild(idx); row.appendChild(t); row.appendChild(d);
-      list.appendChild(row);
-    });
-    panel.appendChild(list);
-
-    var foot = document.createElement("div");
-    foot.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
-      "border-top:1px solid var(--line-soft);background:var(--bg-2)";
-    foot.innerHTML =
-      '<span style="font-size:11px;color:var(--fg-3)">每集生成一篇独立笔记（会依次排队处理）</span>' +
-      '<button class="btn btn-primary" id="ds-ep-go" style="margin-left:auto">生成所选</button>';
-    panel.appendChild(foot);
-
-    el("ds-ep-all").onclick = function () { setAll(true); };
-    el("ds-ep-none").onclick = function () { setAll(false); };
-    el("ds-ep-cur").onclick = function () {
-      var boxes = panel.querySelectorAll('#ds-ep-panel input[type=checkbox]');
-      boxes.forEach(function (b) { b.checked = Number(b.dataset.idx) === video.current_index; });
-      updateCount();
-    };
-    el("ds-ep-go").onclick = generate;
-    panel.style.display = "block";
-    updateCount();
-  }
-
-  function boxes() {
-    return state.panel ? [].slice.call(state.panel.querySelectorAll("input[type=checkbox]")) : [];
-  }
-
-  function setAll(on) {
-    boxes().forEach(function (b) { b.checked = on; });
-    updateCount();
-  }
-
-  function updateCount() {
-    var n = boxes().filter(function (b) { return b.checked; }).length;
-    var c = el("ds-ep-count");
-    if (c) c.textContent = "已选 " + n + " 集";
-    var go = el("ds-ep-go");
-    if (go) { go.textContent = n ? "生成所选（" + n + " 篇）" : "生成所选"; go.disabled = !n || state.running; }
-  }
-
-  /* ---------- 进度条 ---------- */
+  /* ---------------- 进度条 ---------------- */
   function strip() {
     var s = el("ds-batch-strip");
     if (s) return s;
     s = document.createElement("div");
     s.id = "ds-batch-strip";
-    s.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:300;" +
+    s.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:320;" +
       "display:none;align-items:center;gap:10px;min-width:480px;max-width:min(760px,92vw);" +
       "background:var(--bg-1);border:1px solid var(--line);border-radius:12px;" +
       "box-shadow:0 14px 36px rgba(0,0,0,.38);padding:11px 13px";
@@ -512,14 +391,15 @@
       '<button id="ds-batch-stop" class="btn btn-sm btn-outline" style="white-space:nowrap">停止</button>' +
       '<button id="ds-batch-x" class="btn btn-sm btn-ghost" title="关闭" style="white-space:nowrap">✕</button>';
     document.body.appendChild(s);
-    el("ds-batch-x").onclick = function () { if (!state.running) s.style.display = "none"; };
+    el("ds-batch-x").onclick = function () { if (!st.running) s.style.display = "none"; };
     el("ds-batch-stop").onclick = stop;
     return s;
   }
 
   function showStrip() { var s = strip(); s.style.display = "flex"; return s; }
+
   function setStrip(title, sub, pct, color) {
-    var s = showStrip();
+    showStrip();
     el("ds-batch-title").textContent = title;
     el("ds-batch-sub").textContent = sub || "";
     var f = el("ds-batch-fill");
@@ -528,43 +408,48 @@
   }
 
   function stop() {
-    state.cancelFlag = true;
-    if (state.taskId) {
-      fetch("/api/cancel/" + state.taskId, { method: "POST",
+    st.cancel = true;
+    if (st.taskId) {
+      fetch("/api/cancel/" + st.taskId, { method: "POST",
         headers: { "Content-Type": "application/json" }, body: "{}" }).catch(function () {});
     }
-    setStrip("已停止", "后面的剧集不再处理", 100, "var(--fg-2)");
-    setTimeout(function () { state.running = false; updateCount(); }, 300);
+    setStrip("已停止", "后续不再处理", 100, "var(--fg-2)");
+    setTimeout(function () { st.running = false; refreshList(); }, 300);
   }
 
-  /* ---------- 批量生成 ---------- */
-  function runOne(url) {
+  function refreshList() {
+    try {
+      var b = [].slice.call(document.querySelectorAll("button"))
+        .filter(function (x) { return x.innerText.trim() === "刷新列表"; })[0];
+      if (b) b.click();
+    } catch (e) {}
+  }
+
+  /* ---------------- 跑一个视频任务 ---------------- */
+  function runTask(body, label, basePct, span) {
     return new Promise(function (resolve) {
       fetch("/api/process", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url, note_style: state.noteStyle })
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
       })
         .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
         .then(function (res) {
           if (!res.ok) { resolve({ ok: false, error: (res.b && res.b.detail) || "提交失败" }); return; }
-          var tid = res.b.task_id;
-          state.taskId = tid;
-          var es = new EventSource("/api/progress/" + tid);
+          st.taskId = res.b.task_id;
+          var es = new EventSource("/api/progress/" + res.b.task_id);
           var settled = false;
-          function done(result) {
+          function done(r) {
             if (settled) return;
             settled = true;
             try { es.close(); } catch (e) {}
-            state.taskId = null;
-            resolve(result);
+            st.taskId = null;
+            resolve(r);
           }
           es.onmessage = function (ev) {
             var d;
             try { d = JSON.parse(ev.data); } catch (e) { return; }
             if (d.type === "progress") {
-              setStrip(state.curLabel, (d.step ? d.step + " · " : "") + (d.message || ""),
-                state.basePct + ((d.progress || 0) / 100) * state.stepPct);
+              setStrip(label, (d.step ? d.step + " · " : "") + (d.message || ""),
+                basePct + ((d.progress || 0) / 100) * span);
             } else if (d.type === "saved") {
               done({ ok: true, path: d.saved_path });
             } else if (d.type === "error") {
@@ -575,62 +460,342 @@
           };
           es.onerror = function () { done({ ok: false, error: "进度连接中断" }); };
         })
-        .catch(function (e) { resolve({ ok: false, error: "请求后端失败：" + e }); });
+        .catch(function (e) { resolve({ ok: false, error: "请求失败：" + e }); });
     });
   }
 
-  function generate() {
-    if (state.running) return;
-    var v = state.video;
-    if (!v) return;
-    var chosen = boxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
-    if (!chosen.length) return;
+  /* ---------------- 合集面板 ---------------- */
+  function toolbarRow() {
+    var b = [].slice.call(document.querySelectorAll("button"))
+      .filter(function (x) { return x.innerText.trim() === "解析信息"; })[0];
+    return b ? b.parentElement : null;
+  }
 
-    state.running = true; state.cancelFlag = false;
-    updateCount();
-    state.stepPct = 100 / chosen.length;
-    var ok = 0, failed = 0, firstError = "";
-
-    fetch("/api/config", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(function (cfg) { state.noteStyle = (cfg && cfg.note_style) || "full"; })
-      .catch(function () { state.noteStyle = "full"; })
-      .then(function () { return runQueue(); });
-
-    function runQueue() {
-      var i = 0;
-      function next() {
-        if (state.cancelFlag || i >= chosen.length) return finish();
-        var url = chosen[i];
-        var ep = (v.episodes || []).filter(function (e) { return e.url === url; })[0] || {};
-        state.curLabel = "第 " + (i + 1) + "/" + chosen.length + " 集：" + (ep.title || "").slice(0, 26);
-        state.basePct = i * state.stepPct;
-        setStrip(state.curLabel, "正在提交…", state.basePct);
-        runOne(url).then(function (res) {
-          if (res.ok) ok++; else { failed++; firstError = firstError || res.error || ""; }
-          i++;
-          setStrip(state.curLabel, res.ok ? "✓ 已生成" : ("✗ " + (res.error || "").slice(0, 60)),
-            i * state.stepPct, res.ok ? "var(--ok)" : "var(--err)");
-          setTimeout(next, 400);
-        });
-      }
-      next();
+  function ensurePanel() {
+    if (!st.panel) {
+      var p = document.createElement("div");
+      p.id = "ds-ep-panel";
+      p.style.cssText = "margin:10px 0 2px;border:1px solid var(--line);border-radius:10px;" +
+        "background:var(--bg-1);overflow:hidden;display:none";
+      st.panel = p;
     }
+    var row = toolbarRow();
+    if (!row) return null;
+    if (!document.body.contains(st.panel)) row.parentElement.insertBefore(st.panel, row.nextSibling);
+    return st.panel;
+  }
 
-    function finish() {
-      state.running = false;
+  function hidePanel() { if (st.panel) st.panel.style.display = "none"; }
+
+  function render(video) {
+    st.video = video;
+    var panel = ensurePanel();
+    if (!panel) return;
+    var eps = video.episodes || [];
+    var head = video.collection_title ? "合集「" + video.collection_title + "」"
+      : ((eps[0] && eps[0].kind === "season") ? "合集" : "多 P 视频");
+
+    panel.innerHTML = "";
+    var h = document.createElement("div");
+    h.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
+      "border-bottom:1px solid var(--line-soft);background:var(--bg-2);flex-wrap:wrap";
+    h.innerHTML = '<span style="font-size:12px;color:var(--fg-1);font-weight:600">' + head + '</span>' +
+      '<span class="chip">共 ' + eps.length + ' 集</span>' +
+      '<span class="chip">总时长 ' + fmtDur(video.total_duration) + '</span>' +
+      '<span id="ds-ep-count" style="font-size:11px;color:var(--fg-2);margin-left:auto"></span>';
+    panel.appendChild(h);
+
+    var t = document.createElement("div");
+    t.style.cssText = "display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line-soft);flex-wrap:wrap";
+    t.innerHTML = '<button class="btn btn-sm btn-outline" id="ds-ep-all">全选</button>' +
+      '<button class="btn btn-sm btn-outline" id="ds-ep-none">全不选</button>' +
+      '<button class="btn btn-sm btn-outline" id="ds-ep-cur">只选当前</button>' +
+      '<span style="flex:1"></span>' +
+      '<label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--fg-1)">' +
+      '  <input type="radio" name="ds-ep-mode" value="each" checked> 每集一篇</label>' +
+      '<label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--fg-1)">' +
+      '  <input type="radio" name="ds-ep-mode" value="combine"> 合并为一篇（合集笔记）</label>';
+    panel.appendChild(t);
+
+    var list = document.createElement("div");
+    list.style.cssText = "max-height:250px;overflow:auto;padding:4px 0";
+    eps.forEach(function (e) {
+      var row = document.createElement("label");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;font-size:12px";
+      row.onmouseenter = function () { row.style.background = "var(--bg-2)"; };
+      row.onmouseleave = function () { row.style.background = ""; };
+      var cb = document.createElement("input");
+      cb.type = "checkbox"; cb.value = e.url; cb.dataset.idx = e.index;
+      cb.checked = e.index === video.current_index;
+      cb.onchange = updateCount;
+      var idx = document.createElement("span");
+      idx.className = "mono";
+      idx.style.cssText = "color:var(--fg-3);width:30px;text-align:right";
+      idx.textContent = "#" + e.index;
+      var ti = document.createElement("span");
+      ti.style.cssText = "flex:1;color:var(--fg-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+      ti.textContent = e.title || ("第 " + e.index + " 集");
+      var du = document.createElement("span");
+      du.style.cssText = "color:var(--fg-3);font-size:11px";
+      du.textContent = fmtDur(e.duration);
+      row.appendChild(cb); row.appendChild(idx); row.appendChild(ti); row.appendChild(du);
+      list.appendChild(row);
+    });
+    panel.appendChild(list);
+
+    var f = document.createElement("div");
+    f.style.cssText = "display:flex;align-items:center;gap:8px;padding:9px 12px;" +
+      "border-top:1px solid var(--line-soft);background:var(--bg-2)";
+    f.innerHTML = '<span id="ds-ep-hint" style="font-size:11px;color:var(--fg-3)">每集生成一篇独立笔记（依次排队）</span>' +
+      '<button class="btn btn-primary" id="ds-ep-go" style="margin-left:auto">生成所选</button>';
+    panel.appendChild(f);
+
+    el("ds-ep-all").onclick = function () { setAll(true); };
+    el("ds-ep-none").onclick = function () { setAll(false); };
+    el("ds-ep-cur").onclick = function () {
+      boxes().forEach(function (b) { b.checked = Number(b.dataset.idx) === video.current_index; });
       updateCount();
-      setStrip("批量生成结束", "成功 " + ok + " 篇" + (failed ? "，失败 " + failed + " 篇" + (firstError ? "（" + firstError.slice(0, 50) + "）" : "") : ""),
-        100, failed ? "var(--err)" : "var(--ok)");
-      try {
-        var refresh = [].slice.call(document.querySelectorAll("button"))
-          .filter(function (b) { return b.innerText.trim() === "刷新列表"; })[0];
-        if (refresh) refresh.click();
-      } catch (e) {}
+    };
+    [].slice.call(panel.querySelectorAll('input[name=ds-ep-mode]')).forEach(function (r) {
+      r.onchange = function () { st.mode = r.value; updateCount(); };
+    });
+    st.mode = "each";
+    el("ds-ep-go").onclick = generate;
+    panel.style.display = "block";
+    updateCount();
+  }
+
+  function boxes() {
+    return st.panel ? [].slice.call(st.panel.querySelectorAll("input[type=checkbox]")) : [];
+  }
+
+  function setAll(on) { boxes().forEach(function (b) { b.checked = on; }); updateCount(); }
+
+  function updateCount() {
+    var n = boxes().filter(function (b) { return b.checked; }).length;
+    var c = el("ds-ep-count");
+    if (c) c.textContent = "已选 " + n + " 集";
+    var hint = el("ds-ep-hint");
+    if (hint) hint.textContent = st.mode === "combine"
+      ? "把所选剧集合并成一篇总笔记（耗时更省，不含截图）"
+      : "每集生成一篇独立笔记（依次排队）";
+    var go = el("ds-ep-go");
+    if (go) {
+      go.textContent = !n ? "生成所选" : (st.mode === "combine" ? "生成合集笔记（" + n + " 集）" : "生成所选（" + n + " 篇）");
+      go.disabled = !n || st.running;
     }
   }
 
-  /* ---------- 拦截解析结果 ---------- */
+  function generate() {
+    if (st.running) return;
+    var v = st.video;
+    var chosen = boxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    if (!chosen.length) return;
+    st.running = true; st.cancel = false;
+    updateCount();
+
+    fetch("/api/config", { cache: "no-store" }).then(function (r) { return r.json(); })
+      .then(function (cfg) { st.noteStyle = (cfg && cfg.note_style) || "full"; })
+      .catch(function () {})
+      .then(function () {
+        if (st.mode === "combine") return runCombine(v, chosen);
+        return runEach(v, chosen);
+      });
+  }
+
+  function runCombine(v, chosen) {
+    var title = v.collection_title || "";
+    setStrip("正在生成合集笔记…", "共 " + chosen.length + " 集，先逐集取稿再汇总", 2);
+    runTask({ urls: chosen, combine: true, note_style: st.noteStyle, title: title }, "合集笔记", 0, 100)
+      .then(function (res) {
+        st.running = false; updateCount();
+        setStrip("合集笔记完成", res.ok ? "已生成 1 篇：" + String(res.path || "").split("\\").pop() : (res.error || ""),
+          100, res.ok ? "var(--ok)" : "var(--err)");
+        refreshList();
+      });
+  }
+
+  function runEach(v, chosen) {
+    var i = 0, ok = 0, failed = 0, firstErr = "";
+    var span = 100 / chosen.length;
+    function next() {
+      if (st.cancel || i >= chosen.length) return finish();
+      var url = chosen[i];
+      var ep = (v.episodes || []).filter(function (e) { return e.url === url; })[0] || {};
+      var label = "第 " + (i + 1) + "/" + chosen.length + " 集：" + (ep.title || "").slice(0, 22);
+      setStrip(label, "正在提交…", i * span);
+      runTask({ url: url, note_style: st.noteStyle }, label, i * span, span).then(function (res) {
+        if (res.ok) ok++; else { failed++; firstErr = firstErr || res.error || ""; }
+        i++;
+        setStrip(label, res.ok ? "✓ 已生成" : ("✗ " + (res.error || "").slice(0, 50)),
+          i * span, res.ok ? "var(--ok)" : "var(--err)");
+        setTimeout(next, 350);
+      });
+    }
+    function finish() {
+      st.running = false; updateCount();
+      setStrip("批量生成结束", "成功 " + ok + " 篇" + (failed ? "，失败 " + failed + " 篇" : ""),
+        100, failed ? "var(--err)" : "var(--ok)");
+      refreshList();
+    }
+    next();
+  }
+
+  /* ---------------- 合并现有笔记 ---------------- */
+  function mergeButton() {
+    if (el("ds-merge-btn")) return;
+    var b = document.createElement("button");
+    b.id = "ds-merge-btn";
+    b.className = "btn btn-sm btn-outline";
+    b.textContent = "⧉ 合并笔记";
+    b.title = "勾选多篇已有笔记，合并成一篇";
+    b.style.cssText = "position:fixed;left:14px;bottom:16px;z-index:280;background:var(--bg-1);" +
+      "box-shadow:0 6px 18px rgba(0,0,0,.3)";
+    b.onclick = openMergeModal;
+    document.body.appendChild(b);
+  }
+
+  function openMergeModal() {
+    var ov = el("ds-merge-overlay");
+    if (ov) { ov.style.display = "flex"; loadNotes(); return; }
+    ov = document.createElement("div");
+    ov.id = "ds-merge-overlay";
+    ov.className = "overlay";
+    ov.style.cssText = "position:fixed;inset:0;z-index:330;display:flex;align-items:center;justify-content:center;" +
+      "background:rgba(0,0,0,.55)";
+    ov.innerHTML =
+      '<div style="width:640px;max-width:94vw;max-height:82vh;display:flex;flex-direction:column;' +
+      'background:var(--bg-1);border:1px solid var(--line);border-radius:12px;overflow:hidden">' +
+      '  <div style="display:flex;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line-soft)">' +
+      '    <span style="font-size:13px;font-weight:600;color:var(--fg-1)">合并笔记</span>' +
+      '    <span style="font-size:11px;color:var(--fg-3);margin-left:8px">勾选至少两篇</span>' +
+      '    <button id="ds-merge-x" class="btn btn-sm btn-ghost" style="margin-left:auto">✕</button>' +
+      '  </div>' +
+      '  <div style="display:flex;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line-soft)">' +
+      '    <button class="btn btn-sm btn-outline" id="ds-merge-all">全选</button>' +
+      '    <button class="btn btn-sm btn-outline" id="ds-merge-none">清空</button>' +
+      '    <span id="ds-merge-count" style="font-size:11px;color:var(--fg-2);align-self:center"></span>' +
+      '  </div>' +
+      '  <div id="ds-merge-list" style="flex:1;overflow:auto;padding:6px 0;min-height:180px"></div>' +
+      '  <div style="display:flex;gap:8px;align-items:center;padding:10px 14px;border-top:1px solid var(--line-soft);background:var(--bg-2)">' +
+      '    <input id="ds-merge-title" class="input" style="flex:1" placeholder="合并后的标题（留空自动起名）">' +
+      '    <button class="btn btn-primary" id="ds-merge-go">合并</button>' +
+      '  </div>' +
+      '</div>';
+    document.body.appendChild(ov);
+    ov.addEventListener("mousedown", function (e) { if (e.target === ov) ov.style.display = "none"; });
+    el("ds-merge-x").onclick = function () { ov.style.display = "none"; };
+    el("ds-merge-all").onclick = function () { mergeBoxes().forEach(function (b) { b.checked = true; }); mergeCount(); };
+    el("ds-merge-none").onclick = function () { mergeBoxes().forEach(function (b) { b.checked = false; }); mergeCount(); };
+    el("ds-merge-go").onclick = doMerge;
+    loadNotes();
+  }
+
+  function mergeBoxes() {
+    return [].slice.call(document.querySelectorAll("#ds-merge-list input[type=checkbox]"));
+  }
+
+  function mergeCount() {
+    var n = mergeBoxes().filter(function (b) { return b.checked; }).length;
+    var c = el("ds-merge-count");
+    if (c) c.textContent = "已选 " + n + " 篇";
+    var g = el("ds-merge-go");
+    if (g) { g.disabled = n < 2 || st.running; }
+  }
+
+  function loadNotes() {
+    var list = el("ds-merge-list");
+    if (!list) return;
+    list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--fg-3);font-size:12px">正在读取笔记列表…</div>';
+    fetch("/api/history?limit=200", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var items = (d && d.items) || [];
+        list.innerHTML = "";
+        if (!items.length) {
+          list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--fg-3);font-size:12px">还没有笔记</div>';
+          return;
+        }
+        items.forEach(function (it) {
+          var row = document.createElement("label");
+          row.style.cssText = "display:flex;align-items:center;gap:9px;padding:7px 14px;cursor:pointer;font-size:12px";
+          row.onmouseenter = function () { row.style.background = "var(--bg-2)"; };
+          row.onmouseleave = function () { row.style.background = ""; };
+          var cb = document.createElement("input");
+          cb.type = "checkbox"; cb.value = it.path; cb.onchange = mergeCount;
+          var name = document.createElement("span");
+          name.style.cssText = "flex:1;color:var(--fg-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+          name.textContent = it.name.replace(/\.md$/, "");
+          var meta = document.createElement("span");
+          meta.style.cssText = "color:var(--fg-3);font-size:10.5px";
+          var dt = new Date((it.mtime || 0) * 1000);
+          meta.textContent = dt.toLocaleDateString("zh-CN") + " · " + Math.max(1, Math.round((it.size || 0) / 1024)) + "KB";
+          row.appendChild(cb); row.appendChild(name); row.appendChild(meta);
+          list.appendChild(row);
+        });
+        mergeCount();
+      })
+      .catch(function () {
+        list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--err);font-size:12px">读取失败</div>';
+      });
+  }
+
+  function doMerge() {
+    var paths = mergeBoxes().filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    if (paths.length < 2 || st.running) return;
+    var title = (el("ds-merge-title") || {}).value || "";
+    st.running = true;
+    mergeCount();
+    setStrip("正在合并 " + paths.length + " 篇笔记…", "AI 去重、重组中", 5);
+    fetch("/api/merge", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: paths, title: title })
+    })
+      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, b: b }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          st.running = false; mergeCount();
+          setStrip("合并失败", (res.b && res.b.detail) || "", 100, "var(--err)");
+          return;
+        }
+        st.taskId = res.b.task_id;
+        var es = new EventSource("/api/progress/" + res.b.task_id);
+        var settled = false;
+        function done(r) {
+          if (settled) return;
+          settled = true;
+          try { es.close(); } catch (e) {}
+          st.taskId = null; st.running = false; mergeCount();
+          setStrip("合并完成", r.ok ? "已生成：" + String(r.path || "").split("\\").pop() : (r.error || ""),
+            100, r.ok ? "var(--ok)" : "var(--err)");
+          if (r.ok) {
+            var ov = el("ds-merge-overlay");
+            if (ov) ov.style.display = "none";
+          }
+          refreshList();
+        }
+        es.onmessage = function (ev) {
+          var d;
+          try { d = JSON.parse(ev.data); } catch (e) { return; }
+          if (d.type === "progress") {
+            setStrip("正在合并…", (d.step ? d.step + " · " : "") + (d.message || ""), d.progress || 0);
+          } else if (d.type === "saved") {
+            done({ ok: true, path: d.saved_path });
+          } else if (d.type === "error") {
+            done({ ok: false, error: d.message });
+          } else if (d.type === "closed") {
+            done({ ok: false, error: "任务提前结束" });
+          }
+        };
+        es.onerror = function () { done({ ok: false, error: "进度连接中断" }); };
+      })
+      .catch(function (e) {
+        st.running = false; mergeCount();
+        setStrip("合并失败", String(e), 100, "var(--err)");
+      });
+  }
+
+  /* ---------------- 拦截解析结果 ---------------- */
   function installFetchHook() {
     var orig = window.fetch;
     if (!orig || orig.__dsEpisodeHook) return;
@@ -643,7 +808,7 @@
             .then(function (d) {
               var v = d && d.video;
               if (v && v.is_multi && (v.episodes || []).length > 1) render(v);
-              else hide();
+              else hidePanel();
             })
             .catch(function () {});
         }
@@ -656,21 +821,18 @@
 
   function watch() {
     installFetchHook();
+    mergeButton();
     var mo = new MutationObserver(function () {
-      if (!state.video) return;
+      mergeButton();
+      if (!st.video) return;
       var p = ensurePanel();
-      if (p && p.style.display === "none" && (state.video.episodes || []).length > 1) {
-        render(state.video);
-      }
+      if (p && p.style.display === "none" && (st.video.episodes || []).length > 1) render(st.video);
     });
     if (document.body) mo.observe(document.body, { childList: true, subtree: true });
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", watch);
-  } else {
-    watch();
-  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watch);
+  else watch();
 })();
 
     </script>

@@ -433,6 +433,7 @@ async def summarize_text(
     note_style: str = DEFAULT_NOTE_STYLE,
     on_progress: Optional[Callable[[str, int, int], None]] = None,
     reader_background: str = "",
+    force_chunked: bool = False,
 ) -> dict:
     """按笔记类型生成结构化笔记（不含精校文稿）。"""
     if not api_key:
@@ -459,7 +460,9 @@ async def summarize_text(
     if meta_lines:
         header += "\n".join(meta_lines) + "\n"
 
-    if style["chunked"] and len(text) > DETAILS_CHUNK_CHARS:
+    # 合集/合并这类超长输入即使选了"简略"风格也要分块：
+    # 一次输出太长会被截断，导致 JSON 解析失败。
+    if (style["chunked"] or force_chunked) and len(text) > DETAILS_CHUNK_CHARS:
         result = await _summarize_chunked(
             client, text, header, note_style, prompt_template, on_progress,
             reader_background=reader_background,
